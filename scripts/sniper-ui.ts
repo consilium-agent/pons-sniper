@@ -11,16 +11,30 @@ import fs from "fs";
 import http from "http";
 import path from "path";
 import { spawn, type ChildProcess } from "child_process";
-import { createPublicClient, createWalletClient, formatEther, http as viemHttp, maxUint256, parseEventLogs, type Hex } from "viem";
+import {
+  createPublicClient,
+  createWalletClient,
+  formatEther,
+  getAddress,
+  http as viemHttp,
+  isAddress,
+  maxUint256,
+  parseEther,
+  parseEventLogs,
+  type Hex,
+} from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { robinhoodChain } from "../src/config/chain";
-import { PONS_CURVE_ABI, PONS_TOKEN_ABI } from "../src/config/abis";
+import { CONTRACT_ADDRESSES, robinhoodChain } from "../src/config/chain";
+import { PONS_CURVE_ABI, PONS_FACTORY_ABI, PONS_TOKEN_ABI } from "../src/config/abis";
 
 const PORT = Number(process.env.SNIPER_UI_PORT || 3010);
 const CONFIG_PATH = path.resolve("sniper-config.json");
 const EXAMPLE_PATH = path.resolve("sniper-config.example.json");
 const POSITIONS_PATH = path.resolve("sniper-positions.json");
 const HISTORY_PATH = path.resolve("sniper-history.json");
+// Manual buys made while the bot runs; the bot adopts them as positions (it keeps its own copy of the positions file)
+const INBOX_PATH = path.resolve("sniper-manual-buys.json");
+const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 const MAX_LOG_LINES = 400;
 const KEY_RE = /^(0x)?[0-9a-fA-F]{64}$/;
 
@@ -67,7 +81,7 @@ async function walletBalance(cfg: Config, address: string | null): Promise<strin
   }
 }
 
-const NUMBER_FIELDS = ["slippagePercent", "maxCreatorTaxPercent", "maxSnipeTaxPercent", "maxLaunchAgeSeconds", "maxOpenPositions", "takeProfitPercent", "stopLossPercent", "maxHoldSeconds"];
+const NUMBER_FIELDS = ["slippagePercent", "maxCreatorTaxPercent", "maxSnipeTaxPercent", "maxLaunchAgeSeconds", "maxOpenPositions", "takeProfitPercent", "stopLossPercent", "maxHoldSeconds", "requireSocials", "maxDeployerLaunches"];
 const ETH_FIELDS = ["buyEth", "maxTotalSpendEth", "gasReserveEth"];
 const LIST_FIELDS = ["keywords", "blockedKeywords", "allowedDeployers", "blockedDeployers"];
 
@@ -149,6 +163,88 @@ interface Trade {
 }
 
 let selling = false;
+let buying = false;
+
+/**
+ * Manual buy, for launches the bot was too late for: buys `ethAmount` (or what the wallet has above the gas reserve)
+ * of a Pons token on its curve, then hands the position to the bot so take profit / stop loss still apply.
+ */
+async function buyManual(tokenInput: string, ethAmount: string): Promise<{ symbol: string; spent: string; tokens: string; tx: string }> {
+  if (buying) throw new Error("Pembelian lain masih berjalan.");
+  if (!isAddress(tokenInput)) throw new Error("CA token tidak valid.");
+  const token = getAddress(tokenInput);
+  const cfg = readConfig();
+  if (!KEY_RE.test(cfg.privateKey ?? "")) throw new Error("Simpan private key dulu.");
+  const amountText = (ethAmount || String(cfg.buyEth ?? "")).trim();
+  if (!/^\d+(\.\d{1,18})?$/.test(amountText) || Number(amountText) <= 0) throw new Error("Jumlah ETH tidak valid.");
+  if (readJson<StoredPosition[]>(POSITIONS_PATH, []).some((p) => p.token.toLowerCase() === token.toLowerCase())) {
+    throw new Error("Token ini sudah jadi posisi terbuka.");
+  }
+
+  buying = true;
+  try {
+    const key = cfg.privateKey as string;
+    const account = privateKeyToAccount((key.startsWith("0x") ? key : `0x${key}`) as Hex);
+    const transport = viemHttp(cfg.rpcUrl || process.env.ROBINHOOD_RPC_URL || undefined);
+    const publicClient = createPublicClient({ chain: robinhoodChain, transport });
+    const walletClient = createWalletClient({ account, chain: robinhoodChain, transport });
+
+    const launch = await publicClient.readContract({ address: CONTRACT_ADDRESSES.factory, abi: PONS_FACTORY_ABI, functionName: "getLaunchedToken", args: [token] });
+    if (!launch.exists) throw new Error("Itu bukan token Pons.");
+    if (launch.pairToken !== ZERO_ADDRESS) throw new Error("Token ini tidak dipasangkan dengan ETH.");
+    const curve = launch.curve;
+    const [symbol, graduated, snipeTaxBps, balance] = await Promise.all([
+      publicClient.readContract({ address: token, abi: PONS_TOKEN_ABI, functionName: "symbol" }),
+      publicClient.readContract({ address: curve, abi: PONS_CURVE_ABI, functionName: "graduated" }),
+      publicClient.readContract({ address: curve, abi: PONS_CURVE_ABI, functionName: "currentSnipeTaxBps", args: [account.address] }),
+      publicClient.getBalance({ address: account.address }),
+    ]);
+    if (graduated) throw new Error(`$${symbol} sudah graduate ke DEX, tidak bisa dibeli di curve.`);
+    const maxSnipeTax = Number(cfg.maxSnipeTaxPercent ?? 1);
+    if (Number(snipeTaxBps) > maxSnipeTax * 100) {
+      throw new Error(`Anti-snipe tax $${symbol} masih ${Number(snipeTaxBps) / 100}% (batas ${maxSnipeTax}%). Tunggu beberapa detik lalu coba lagi.`);
+    }
+
+    // Like the bot: a wallet a little short buys with what it has above the gas reserve
+    const reserve = parseEther(String(cfg.gasReserveEth ?? "0.001"));
+    const wanted = parseEther(amountText);
+    const spendable = balance > reserve ? balance - reserve : 0n;
+    const buyWei = wanted < spendable ? wanted : spendable;
+    if (buyWei === 0n) throw new Error(`Saldo wallet ${formatEther(balance)} ETH, tidak cukup (cadangan gas ${formatEther(reserve)} ETH).`);
+
+    const { request, result: tokensOut } = await publicClient.simulateContract({
+      account,
+      address: curve,
+      abi: PONS_CURVE_ABI,
+      functionName: "buy",
+      args: [buyWei, 0n, account.address],
+      value: buyWei,
+    });
+    const slippage = Number(cfg.slippagePercent ?? 15);
+    const minTokensOut = (tokensOut * BigInt(Math.round((100 - slippage) * 100))) / 10000n;
+    const buyTx = await walletClient.writeContract({ ...request, args: [buyWei, minTokensOut, account.address] });
+    const receipt = await publicClient.waitForTransactionReceipt({ hash: buyTx });
+    if (receipt.status !== "success") throw new Error(`Transaksi beli gagal (${buyTx}), harga bergerak melewati slippage. Coba lagi.`);
+
+    const position = { token, curve, symbol, costWei: buyWei.toString(), boughtAt: Date.now(), buyTx };
+    if (bot) {
+      fs.writeFileSync(INBOX_PATH, JSON.stringify([...readJson<unknown[]>(INBOX_PATH, []), position], null, 2), "utf-8");
+    } else {
+      fs.writeFileSync(POSITIONS_PATH, JSON.stringify([...readJson<unknown[]>(POSITIONS_PATH, []), position], null, 2), "utf-8");
+    }
+    pushLog(`[${new Date().toLocaleTimeString()}] BUY   $${symbol} ${token} (manual) for ${formatEther(buyWei)} ETH (${buyTx})`);
+
+    // Approve now so selling later is one transaction
+    const allowance = await publicClient.readContract({ address: token, abi: PONS_TOKEN_ABI, functionName: "allowance", args: [account.address, curve] });
+    if (allowance < maxUint256 / 2n) {
+      const approveTx = await walletClient.writeContract({ address: token, abi: PONS_TOKEN_ABI, functionName: "approve", args: [curve, maxUint256] });
+      await publicClient.waitForTransactionReceipt({ hash: approveTx }).catch(() => undefined);
+    }
+    return { symbol, spent: formatEther(buyWei), tokens: formatEther(tokensOut), tx: buyTx };
+  } finally {
+    buying = false;
+  }
+}
 
 /** Manual exit: sells the whole balance of one open position on its curve, right now. */
 async function sellPosition(token: string): Promise<string> {
@@ -282,6 +378,15 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { error: (e.shortMessage || e.message || "Sell failed").split("\n")[0] });
       }
     }
+    if (req.method === "POST" && req.url === "/api/buy") {
+      const body = await readBody(req);
+      try {
+        return sendJson(res, 200, { ok: true, ...(await buyManual(String(body.token ?? "").trim(), String(body.eth ?? ""))) });
+      } catch (err) {
+        const e = err as { shortMessage?: string; message?: string };
+        return sendJson(res, 400, { error: (e.shortMessage || e.message || "Beli gagal").split("\n")[0] });
+      }
+    }
     if (req.method === "POST" && req.url === "/api/history/delete") {
       const body = await readBody(req);
       const history = readJson<Trade[]>(HISTORY_PATH, []);
@@ -376,6 +481,17 @@ const PAGE = String.raw`<!doctype html>
   </div>
 
   <div class="card">
+    <h2>Beli manual</h2>
+    <div class="muted" style="margin-bottom:10px">Untuk launch yang terlewat bot. Setelah dibeli, posisinya tetap dijaga take profit / stop loss bot.</div>
+    <div class="row" style="justify-content:flex-start">
+      <input id="buyToken" placeholder="CA token 0x..." style="flex:1 1 360px">
+      <input id="buyEth" placeholder="ETH (kosong = Beli per snipe)" style="flex:0 1 220px">
+      <button id="btnBuy" class="primary">Beli sekarang</button>
+    </div>
+    <div id="buyMsg" style="margin-top:8px;font-size:13px"></div>
+  </div>
+
+  <div class="card">
     <h2>Posisi terbuka</h2>
     <div id="positions" class="muted">Tidak ada posisi.</div>
   </div>
@@ -419,6 +535,8 @@ const PAGE = String.raw`<!doctype html>
           <label>Maks creator tax (%)<small>Lewati token dengan tax dev di atas ini</small><input name="maxCreatorTaxPercent"></label>
           <label>Maks snipe tax (%)<small>Bot menunggu sampai snipe tax turun ke sini</small><input name="maxSnipeTaxPercent"></label>
           <label>Maks umur launch (detik)<small>Lewati token yang sudah lebih tua dari ini</small><input name="maxLaunchAgeSeconds"></label>
+          <label>Wajib punya sosial<small>Lewati token tanpa X/Telegram/website on-chain</small><select name="requireSocials"><option value="0">Tidak</option><option value="1">Ya</option></select></label>
+          <label>Maks launch lain dari dev<small>Lewati dev yang sudah launch lebih dari ini. 0 = tidak dicek</small><input name="maxDeployerLaunches"></label>
           <label>RPC URL<small>Kosong = RPC bawaan</small><input name="rpcUrl" placeholder="https://..."></label>
         </div>
         <div class="grid" style="margin-top:12px;grid-template-columns:repeat(auto-fill,minmax(320px,1fr))">
@@ -519,6 +637,22 @@ const PAGE = String.raw`<!doctype html>
   };
   $("btnStop").onclick = function () { post("/api/stop").then(function () { setMsg("Bot dihentikan."); refresh(); }).catch(function (e) { setMsg(e.message, true); }); };
 
+  $("btnBuy").onclick = function () {
+    var token = $("buyToken").value.trim();
+    var amount = $("buyEth").value.trim();
+    var bm = $("buyMsg");
+    if (!/^0x[0-9a-fA-F]{40}$/.test(token)) { bm.style.color = "#f87171"; bm.textContent = "Isi CA token yang valid (0x + 40 karakter)."; return; }
+    if (!confirm("Beli " + token + " dengan " + (amount || "jumlah Beli per snipe") + " ETH sekarang? Ini transaksi sungguhan.")) return;
+    $("btnBuy").disabled = true;
+    bm.style.color = "#a1a1aa"; bm.textContent = "Membeli...";
+    post("/api/buy", { token: token, eth: amount }).then(function (r) {
+      bm.style.color = "#4ade80";
+      bm.textContent = "Terbeli $" + r.symbol + " pakai " + Number(r.spent).toFixed(6) + " ETH (" + Number(r.tokens).toLocaleString() + " token). Tx " + r.tx;
+      $("buyToken").value = "";
+      refresh();
+    }).catch(function (e) { bm.style.color = "#f87171"; bm.textContent = e.message; })
+      .finally(function () { $("btnBuy").disabled = false; });
+  };
   $("positions").addEventListener("click", function (e) {
     var token = e.target && e.target.getAttribute && e.target.getAttribute("data-sell");
     if (!token) return;

@@ -51,6 +51,8 @@ interface SniperConfig {
   blockedKeywords: string[];
   allowedDeployers: string[]; // only snipe these deployers (empty = any)
   blockedDeployers: string[];
+  requireSocials?: number; // 1 = skip tokens with no socials set on-chain
+  maxDeployerLaunches?: number; // skip devs who launched more than this many other Pons tokens (0 = not checked)
   rpcUrl?: string; // optional private RPC (falls back to ROBINHOOD_RPC_URL, then the public endpoint)
 }
 
@@ -81,6 +83,7 @@ const EXECUTE = args.includes("--execute");
 const CONFIG_PATH = path.resolve(args.includes("--config") ? args[args.indexOf("--config") + 1] : "sniper-config.json");
 const POSITIONS_PATH = path.resolve("sniper-positions.json");
 const HISTORY_PATH = path.resolve("sniper-history.json");
+const INBOX_PATH = path.resolve("sniper-manual-buys.json"); // manual buys from the dashboard, adopted below
 
 const POLL_MS = 300;
 const POSITION_CHECK_MS = 3000;
@@ -127,6 +130,8 @@ let waiting: LaunchLog[] = [];
 const buySent = new Set<string>();
 // Launches whose buy simulation reverted once; logged a single time, then retried quietly like `waiting`
 const revertLogged = new Set<string>();
+// Earlier Pons launches per deployer, cached so the tax re-checks do not rescan the chain
+const deployerLaunches = new Map<string, Promise<number>>();
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const log = (msg: string) => console.log(`[${new Date().toLocaleTimeString()}] ${msg}`);
@@ -147,6 +152,26 @@ function loadPositions() {
     positions = JSON.parse(fs.readFileSync(POSITIONS_PATH, "utf-8")) as Position[];
   } catch {
     positions = [];
+  }
+}
+
+/** Takes over positions bought with the dashboard's "Beli manual" while this process was running. */
+function adoptManualBuys() {
+  if (!fs.existsSync(INBOX_PATH)) return;
+  const taken = `${INBOX_PATH}.${process.pid}`;
+  try {
+    fs.renameSync(INBOX_PATH, taken);
+    const incoming = JSON.parse(fs.readFileSync(taken, "utf-8")) as Position[];
+    for (const pos of incoming) {
+      if (positions.some((p) => p.token.toLowerCase() === pos.token.toLowerCase())) continue;
+      positions.push(pos);
+      log(`ADOPT $${pos.symbol} ${pos.token}: manual buy for ${formatEther(BigInt(pos.costWei))} ETH, now managed (TP/SL)`);
+    }
+    savePositions();
+  } catch (err) {
+    log(`warn  manual buys: ${shortError(err)}`);
+  } finally {
+    fs.rmSync(taken, { force: true });
   }
 }
 
@@ -180,6 +205,28 @@ async function ensureAllowance(token: `0x${string}`, curve: `0x${string}`, amoun
 
 type LaunchLog = { token: `0x${string}`; curve: `0x${string}`; deployer: `0x${string}`; pairToken: `0x${string}`; blockNumber: bigint };
 
+/** How many other tokens this deployer launched through the Pons factory (whole chain history). */
+function otherLaunches(launch: LaunchLog): Promise<number> {
+  const key = launch.deployer.toLowerCase();
+  let job = deployerLaunches.get(key);
+  if (!job) {
+    job = (async () => {
+      const WINDOW = 9_000_000n;
+      const tokens = new Set<string>();
+      for (let to = launch.blockNumber; to >= 0n; to -= WINDOW) {
+        const from = to >= WINDOW ? to - WINDOW + 1n : 0n;
+        const logs = await publicClient.getLogs({ address: CONTRACT_ADDRESSES.factory, event: TOKEN_LAUNCHED, args: { deployer: launch.deployer }, fromBlock: from, toBlock: to });
+        for (const l of logs) if (l.args.token) tokens.add(l.args.token.toLowerCase());
+      }
+      tokens.delete(launch.token.toLowerCase());
+      return tokens.size;
+    })();
+    job.catch(() => deployerLaunches.delete(key));
+    deployerLaunches.set(key, job);
+  }
+  return job;
+}
+
 /**
  * Returns the reason a launch is skipped, or null when it passes every filter. `retry` is set when only Pons'
  * anti-snipe tax is in the way: it starts near 99% and decays within seconds, so the launch is checked again.
@@ -208,7 +255,16 @@ async function rejectReason(launch: LaunchLog): Promise<{ reason: string | null;
   else if (Number(creatorTaxBps) > cfg.maxCreatorTaxPercent * 100) reason = `creator tax ${Number(creatorTaxBps) / 100}% too high`;
   else if (BLOCKED_KEYWORDS.some((k) => text.includes(k))) reason = "name matches blockedKeywords";
   else if (KEYWORDS.length > 0 && !KEYWORDS.some((k) => text.includes(k))) reason = "name matches no keyword";
-  else if (Number(snipeTaxBps) > cfg.maxSnipeTaxPercent * 100) {
+  if (!reason && cfg.requireSocials) {
+    const info = await publicClient.readContract({ address: launch.token, abi: PONS_TOKEN_ABI, functionName: "getTokenInfo" });
+    if (!Object.values(info[3]).some((v) => String(v).trim())) reason = "no socials set";
+  }
+  if (!reason && cfg.maxDeployerLaunches) {
+    const n = await otherLaunches(launch);
+    if (n > cfg.maxDeployerLaunches) reason = `deployer launched ${n} other tokens (limit ${cfg.maxDeployerLaunches})`;
+  }
+  if (reason) return { reason, symbol };
+  if (Number(snipeTaxBps) > cfg.maxSnipeTaxPercent * 100) {
     return { reason: `snipe tax ${Number(snipeTaxBps) / 100}% still active`, symbol, retry: true };
   }
   return { reason, symbol };
@@ -384,6 +440,7 @@ async function managePosition(pos: Position) {
 
 async function main() {
   loadPositions();
+  if (EXECUTE) adoptManualBuys();
   const [chainId, balance, launchEnabled] = await Promise.all([
     publicClient.getChainId(),
     publicClient.getBalance({ address: account.address }),
@@ -421,6 +478,7 @@ async function main() {
 
       if (EXECUTE && Date.now() - lastPositionCheck >= POSITION_CHECK_MS) {
         lastPositionCheck = Date.now();
+        adoptManualBuys();
         for (const pos of [...positions]) {
           await managePosition(pos).catch((err) => log(`warn  $${pos.symbol}: ${shortError(err)}`));
         }

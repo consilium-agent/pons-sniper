@@ -12,7 +12,11 @@
   "stopLossPercent": 30,
   "maxHoldSeconds": 0,
   "keywords": [],
-  "blockedKeywords": ["test"],
+  "blockedKeywords": [
+    "test"
+  ],
   "allowedDeployers": [],
-  "blockedDeployers": []
+  "blockedDeployers": [],
+  "requireSocials": 0,
+  "maxDeployerLaunches": 0
 }
