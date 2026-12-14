@@ -18,5 +18,7 @@
   "allowedDeployers": [],
   "blockedDeployers": [],
   "requireSocials": 0,
-  "maxDeployerLaunches": 0
+  "maxDeployerLaunches": 0,
+  "trailStartPercent": 30,
+  "trailPercent": 20
 }

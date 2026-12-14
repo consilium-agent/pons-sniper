@@ -1,6 +1,7 @@
 /**
- * Pons v2 sniper for Robinhood Chain: watches the factory for new launches, buys the ones that pass your
- * filters, then sells on take-profit / stop-loss / max hold time.
+ * Pons sniper for Robinhood Chain: watches the v2 and v3 factories for new launches, buys the ones that pass your
+ * filters, then sells on take-profit / stop-loss / max hold time. v2 tokens trade on their bonding curve, v3 tokens
+ * on their Uniswap v4 pool (see src/ponsV3.ts).
  *
  *   npx tsx scripts/pons-sniper.ts              # dry run: shows what it WOULD buy, sends nothing
  *   npx tsx scripts/pons-sniper.ts --execute    # really buys and sells
@@ -22,6 +23,7 @@ import {
   createWalletClient,
   formatEther,
   http,
+  fallback,
   maxUint256,
   parseAbiItem,
   parseEther,
@@ -31,6 +33,7 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 import { CONTRACT_ADDRESSES, robinhoodChain } from "../src/config/chain";
 import { PONS_CURVE_ABI, PONS_FACTORY_ABI, PONS_TOKEN_ABI } from "../src/config/abis";
+import { PONS_V3, TOKEN_LAUNCHED_INSTANT, buyV3, ensureV3SellApproval, loadV3Pool, quoteV3Buy, quoteV3Sell, sellV3, v3LaunchEnabled, v3SnipeTaxBps, type V3Pool } from "../src/ponsV3";
 
 // ─── Config ──────────────────────────────────────────────────────────────────
 
@@ -46,6 +49,8 @@ interface SniperConfig {
   gasReserveEth: string; // never spend below this balance
   takeProfitPercent: number; // sell when the position is worth +X% (after fees)
   stopLossPercent: number; // sell when it is worth -X%
+  trailStartPercent?: number; // once a position has been up this much, the stop follows the peak (0 = off)
+  trailPercent?: number; // the trailing stop sells when the value falls this % below its peak (never below break-even)
   maxHoldSeconds: number; // sell anyway after this long (0 = never)
   keywords: string[]; // name/symbol must contain one of these (empty = any)
   blockedKeywords: string[];
@@ -58,13 +63,16 @@ interface SniperConfig {
 
 interface Position {
   token: `0x${string}`;
-  curve: `0x${string}`;
+  curve: `0x${string}`; // zero address for v3 tokens
+  version?: 3; // missing = v2 (bonding curve)
   symbol: string;
   costWei: string;
   boughtAt: number;
   buyTx: string;
   valueWei?: string; // what selling everything would pay right now, refreshed every few seconds
   pnlPercent?: number;
+  peakPnlPercent?: number; // best P/L seen, drives the trailing stop
+  stopPnlPercent?: number; // where the stop sits now (shown on the dashboard)
 }
 
 interface Trade {
@@ -85,7 +93,7 @@ const POSITIONS_PATH = path.resolve("sniper-positions.json");
 const HISTORY_PATH = path.resolve("sniper-history.json");
 const INBOX_PATH = path.resolve("sniper-manual-buys.json"); // manual buys from the dashboard, adopted below
 
-const POLL_MS = 300;
+const POLL_MS = 150;
 const POSITION_CHECK_MS = 3000;
 const MULTICALL3 = "0xcA11bde05977b3631167028862bE2a173976CA11" as const;
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
@@ -108,7 +116,9 @@ function loadConfig(): SniperConfig {
 
 const cfg = loadConfig();
 const account = privateKeyToAccount((cfg.privateKey.startsWith("0x") ? cfg.privateKey : `0x${cfg.privateKey}`) as Hex);
-const transport = http(cfg.rpcUrl || process.env.ROBINHOOD_RPC_URL || undefined);
+// Primary RPC plus a backup: one slow answer used to kill the bot at startup ("The request took too long to respond")
+const rpcUrls = [...new Set([cfg.rpcUrl, process.env.ROBINHOOD_RPC_URL, "https://robinhood-rpc.publicnode.com", "https://robinhood.drpc.org"].filter(Boolean) as string[])];
+const transport = fallback(rpcUrls.map((u) => http(u, { timeout: 20_000, retryCount: 3 })));
 // viem polls receipts every 4s by default; Robinhood Chain makes ~10 blocks a second
 const publicClient = createPublicClient({ chain: robinhoodChain, transport, pollingInterval: 250 });
 const walletClient = createWalletClient({ account, chain: robinhoodChain, transport });
@@ -132,8 +142,36 @@ const buySent = new Set<string>();
 const revertLogged = new Set<string>();
 // Earlier Pons launches per deployer, cached so the tax re-checks do not rescan the chain
 const deployerLaunches = new Map<string, Promise<number>>();
+// v3 pool keys, looked up once per token
+const v3Pools = new Map<string, Promise<V3Pool>>();
+function v3Pool(token: `0x${string}`): Promise<V3Pool> {
+  const key = token.toLowerCase();
+  let job = v3Pools.get(key);
+  if (!job) {
+    job = loadV3Pool(publicClient, token);
+    job.catch(() => v3Pools.delete(key));
+    v3Pools.set(key, job);
+  }
+  return job;
+}
+// Name, symbol and launch time never change, so the snipe-tax re-checks only read the tax and the head block
+const tokenStatics = new Map<string, Promise<[string, string, bigint]>>();
+function tokenStatic(launch: { token: `0x${string}`; blockNumber: bigint }): Promise<[string, string, bigint]> {
+  const key = launch.token.toLowerCase();
+  let job = tokenStatics.get(key);
+  if (!job) {
+    job = Promise.all([
+      publicClient.readContract({ address: launch.token, abi: PONS_TOKEN_ABI, functionName: "name" }),
+      publicClient.readContract({ address: launch.token, abi: PONS_TOKEN_ABI, functionName: "symbol" }),
+      publicClient.getBlock({ blockNumber: launch.blockNumber }).then((b) => b.timestamp),
+    ]);
+    job.catch(() => tokenStatics.delete(key));
+    tokenStatics.set(key, job);
+  }
+  return job;
+}
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const sleep =(ms: number) => new Promise((r) => setTimeout(r, ms));
 const log = (msg: string) => console.log(`[${new Date().toLocaleTimeString()}] ${msg}`);
 const shortError = (err: unknown) => {
   // A revert's first line is only "reverted with the following signature:", the useful part is the reason/selector
@@ -203,7 +241,7 @@ async function ensureAllowance(token: `0x${string}`, curve: `0x${string}`, amoun
 
 // ─── Buying ──────────────────────────────────────────────────────────────────
 
-type LaunchLog = { token: `0x${string}`; curve: `0x${string}`; deployer: `0x${string}`; pairToken: `0x${string}`; blockNumber: bigint };
+type LaunchLog = { version: 2 | 3; token: `0x${string}`; curve: `0x${string}`; deployer: `0x${string}`; pairToken: `0x${string}`; blockNumber: bigint };
 
 /** How many other tokens this deployer launched through the Pons factory (whole chain history). */
 function otherLaunches(launch: LaunchLog): Promise<number> {
@@ -215,8 +253,11 @@ function otherLaunches(launch: LaunchLog): Promise<number> {
       const tokens = new Set<string>();
       for (let to = launch.blockNumber; to >= 0n; to -= WINDOW) {
         const from = to >= WINDOW ? to - WINDOW + 1n : 0n;
-        const logs = await publicClient.getLogs({ address: CONTRACT_ADDRESSES.factory, event: TOKEN_LAUNCHED, args: { deployer: launch.deployer }, fromBlock: from, toBlock: to });
-        for (const l of logs) if (l.args.token) tokens.add(l.args.token.toLowerCase());
+        const [v2, v3] = await Promise.all([
+          publicClient.getLogs({ address: CONTRACT_ADDRESSES.factory, event: TOKEN_LAUNCHED, args: { deployer: launch.deployer }, fromBlock: from, toBlock: to }),
+          publicClient.getLogs({ address: PONS_V3.factory, event: TOKEN_LAUNCHED_INSTANT, args: { deployer: launch.deployer }, fromBlock: from, toBlock: to }),
+        ]);
+        for (const l of [...v2, ...v3]) if (l.args.token) tokens.add(l.args.token.toLowerCase());
       }
       tokens.delete(launch.token.toLowerCase());
       return tokens.size;
@@ -237,18 +278,23 @@ async function rejectReason(launch: LaunchLog): Promise<{ reason: string | null;
   if (BLOCKED_DEPLOYERS.includes(deployer)) return { reason: "deployer is blocked", symbol: "?" };
   if (ALLOWED_DEPLOYERS.length > 0 && !ALLOWED_DEPLOYERS.includes(deployer)) return { reason: "deployer not in allowedDeployers", symbol: "?" };
 
-  const [name, symbol, creatorTaxBps, snipeTaxBps, graduated, launchBlock, head] = await Promise.all([
-    publicClient.readContract({ address: launch.token, abi: PONS_TOKEN_ABI, functionName: "name" }),
-    publicClient.readContract({ address: launch.token, abi: PONS_TOKEN_ABI, functionName: "symbol" }),
-    publicClient.readContract({ address: launch.curve, abi: PONS_CURVE_ABI, functionName: "creatorTaxBps" }),
-    publicClient.readContract({ address: launch.curve, abi: PONS_CURVE_ABI, functionName: "currentSnipeTaxBps", args: [account.address] }),
-    publicClient.readContract({ address: launch.curve, abi: PONS_CURVE_ABI, functionName: "graduated" }),
-    publicClient.getBlock({ blockNumber: launch.blockNumber }),
+  // v3 has no curve: the creator tax sits on the hook's pool record and there is no graduation
+  const taxes: Promise<[number, number, boolean]> =
+    launch.version === 3
+      ? v3Pool(launch.token).then(async (pool) => [pool.creatorTaxBps, await v3SnipeTaxBps(publicClient, pool), false])
+      : Promise.all([
+          publicClient.readContract({ address: launch.curve, abi: PONS_CURVE_ABI, functionName: "creatorTaxBps" }).then(Number),
+          publicClient.readContract({ address: launch.curve, abi: PONS_CURVE_ABI, functionName: "currentSnipeTaxBps", args: [account.address] }).then(Number),
+          publicClient.readContract({ address: launch.curve, abi: PONS_CURVE_ABI, functionName: "graduated" }),
+        ]);
+  const [[name, symbol, launchTimestamp], [creatorTaxBps, snipeTaxBps, graduated], head] = await Promise.all([
+    tokenStatic(launch),
+    taxes,
     publicClient.getBlock(),
   ]);
 
   const text = `${name} ${symbol}`.toLowerCase();
-  const age = Number(head.timestamp - launchBlock.timestamp);
+  const age = Number(head.timestamp - launchTimestamp);
   let reason: string | null = null;
   if (graduated) reason = "already graduated";
   else if (age > cfg.maxLaunchAgeSeconds) reason = `too late (${age}s old)`;
@@ -256,8 +302,9 @@ async function rejectReason(launch: LaunchLog): Promise<{ reason: string | null;
   else if (BLOCKED_KEYWORDS.some((k) => text.includes(k))) reason = "name matches blockedKeywords";
   else if (KEYWORDS.length > 0 && !KEYWORDS.some((k) => text.includes(k))) reason = "name matches no keyword";
   if (!reason && cfg.requireSocials) {
-    const info = await publicClient.readContract({ address: launch.token, abi: PONS_TOKEN_ABI, functionName: "getTokenInfo" });
-    if (!Object.values(info[3]).some((v) => String(v).trim())) reason = "no socials set";
+    // getTokenInfo is the v2 token layout; a token without it counts as having no socials
+    const info = await publicClient.readContract({ address: launch.token, abi: PONS_TOKEN_ABI, functionName: "getTokenInfo" }).catch(() => null);
+    if (!info || !Object.values(info[3]).some((v) => String(v).trim())) reason = "no socials set";
   }
   if (!reason && cfg.maxDeployerLaunches) {
     const n = await otherLaunches(launch);
@@ -288,6 +335,9 @@ function retryAfterError(launch: LaunchLog, err: unknown) {
 
 async function snipe(launch: LaunchLog) {
   if (positions.some((p) => p.token === launch.token)) return;
+  // Balance is read alongside the filters so a passing launch goes straight to the buy
+  const balanceJob = publicClient.getBalance({ address: account.address });
+  balanceJob.catch(() => {});
   const { reason, symbol, retry } = await rejectReason(launch);
   const wasWaiting = waiting.some((w) => w.token === launch.token);
   if (retry) {
@@ -302,7 +352,7 @@ async function snipe(launch: LaunchLog) {
   if (positions.length >= cfg.maxOpenPositions) return log(`skip  $${symbol}: ${positions.length} positions already open`);
   if (spentWei + BUY_WEI > MAX_SPEND_WEI) return log(`skip  $${symbol}: maxTotalSpendEth budget used up`);
 
-  const balance = await publicClient.getBalance({ address: account.address });
+  const balance = await balanceJob;
   const underfunded = balance < BUY_WEI + GAS_RESERVE_WEI;
   // A wallet a little short of buyEth + gas reserve still buys with what it has (balance minus the reserve)
   // instead of missing the launch; only skip when that would be under half of buyEth
@@ -310,6 +360,8 @@ async function snipe(launch: LaunchLog) {
   const buyWei = underfunded && EXECUTE ? spendable : BUY_WEI;
   if (buyWei * 2n < BUY_WEI) return log(`skip  $${symbol}: wallet balance ${formatEther(balance)} ETH is too low`);
   if (buyWei < BUY_WEI) log(`note  $${symbol}: balance ${formatEther(balance)} ETH is short, buying with ${formatEther(buyWei)} ETH instead of ${cfg.buyEth}`);
+
+  if (launch.version === 3) return snipeV3(launch, symbol, buyWei);
 
   // Simulating the real buy both prices it and catches honeypot-style reverts before any ETH is sent
   const simulation = await publicClient.simulateContract({
@@ -369,17 +421,55 @@ async function snipe(launch: LaunchLog) {
   await ensureAllowance(launch.token, launch.curve, maxUint256).catch((err) => log(`warn  approve $${symbol}: ${shortError(err)}`));
 }
 
+/**
+ * v3 buy on the token's Uniswap v4 pool. The Quoter runs the real swap, so it prices the buy (fees and snipe tax
+ * included) and catches a pool that cannot be bought before any ETH is sent.
+ */
+async function snipeV3(launch: LaunchLog, symbol: string, buyWei: bigint) {
+  const pool = await v3Pool(launch.token);
+  if (!EXECUTE) {
+    const tokensOut = await quoteV3Buy(publicClient, pool, BUY_WEI);
+    spentWei += BUY_WEI;
+    return log(`DRY   would buy $${symbol} ${launch.token} (v3) with ${cfg.buyEth} ETH -> ${Number(formatEther(tokensOut)).toLocaleString()} tokens`);
+  }
+  // sendTransaction estimates gas first, so a revert there means nothing was broadcast and the launch can be retried
+  const { hash: buyTx } = await buyV3(publicClient, walletClient, pool, buyWei, cfg.slippagePercent).catch((err) => {
+    const notSent = err instanceof BaseError && err.walk((e) => /EstimateGas|ExecutionReverted|ContractFunctionRevert/.test((e as Error).name)) !== null;
+    if (!notSent) buySent.add(launch.token);
+    throw err;
+  });
+  buySent.add(launch.token);
+  spentWei += buyWei;
+  positions.push({ token: launch.token, curve: ZERO_ADDRESS, version: 3, symbol, costWei: buyWei.toString(), boughtAt: Date.now(), buyTx });
+  savePositions();
+  const receipt = await publicClient.waitForTransactionReceipt({ hash: buyTx });
+  if (receipt.status !== "success") {
+    spentWei -= buyWei;
+    positions = positions.filter((p) => p.token !== launch.token);
+    savePositions();
+    buySent.delete(launch.token);
+    if (!waiting.some((w) => w.token === launch.token)) waiting.push(launch);
+    return log(`FAIL  buy $${symbol} (v3) reverted (${buyTx}), retrying with a fresh price until maxLaunchAgeSeconds`);
+  }
+  log(`BUY   $${symbol} ${launch.token} (v3) for ${formatEther(buyWei)} ETH (${buyTx})`);
+  // Approve Permit2 + router once now so the exit is a single transaction later (retried before selling if this fails)
+  await ensureV3SellApproval(publicClient, walletClient, launch.token, maxUint256 >> 96n).catch((err) => log(`warn  approve $${symbol}: ${shortError(err)}`));
+}
+
 // ─── Selling ─────────────────────────────────────────────────────────────────
 
 async function managePosition(pos: Position) {
-  const [balance, graduated] = await publicClient.multicall({
-    multicallAddress: MULTICALL3,
-    allowFailure: false,
-    contracts: [
-      { address: pos.token, abi: PONS_TOKEN_ABI, functionName: "balanceOf", args: [account.address] },
-      { address: pos.curve, abi: PONS_CURVE_ABI, functionName: "graduated" },
-    ],
-  });
+  const v3 = pos.version === 3;
+  const [balance, graduated] = v3
+    ? [await publicClient.readContract({ address: pos.token, abi: PONS_TOKEN_ABI, functionName: "balanceOf", args: [account.address] }), false]
+    : await publicClient.multicall({
+        multicallAddress: MULTICALL3,
+        allowFailure: false,
+        contracts: [
+          { address: pos.token, abi: PONS_TOKEN_ABI, functionName: "balanceOf", args: [account.address] },
+          { address: pos.curve, abi: PONS_CURVE_ABI, functionName: "graduated" },
+        ],
+      });
 
   const close = (why: string, reason: string, receivedWei: bigint | null, tx: string | null) => {
     positions = positions.filter((p) => p.token !== pos.token);
@@ -399,16 +489,25 @@ async function managePosition(pos: Position) {
     return close(`GRAD  $${pos.symbol} graduated to the DEX. The bot only sells on the curve, sell ${pos.token} manually.`, "graduated", null, null);
   }
 
-  // Selling needs the allowance, and so does simulating it
-  await ensureAllowance(pos.token, pos.curve, balance);
   // What selling everything right now would really pay out (fees and taxes included)
-  const { request, result: quoteOut } = await publicClient.simulateContract({
-    account,
-    address: pos.curve,
-    abi: PONS_CURVE_ABI,
-    functionName: "sell",
-    args: [balance, 0n, account.address],
-  });
+  let quoteOut: bigint;
+  let sellOnCurve: (() => Promise<Hex>) | null = null;
+  if (v3) {
+    quoteOut = await quoteV3Sell(publicClient, await v3Pool(pos.token), balance);
+  } else {
+    // Selling needs the allowance, and so does simulating it
+    await ensureAllowance(pos.token, pos.curve, balance);
+    const { request, result } = await publicClient.simulateContract({
+      account,
+      address: pos.curve,
+      abi: PONS_CURVE_ABI,
+      functionName: "sell",
+      args: [balance, 0n, account.address],
+    });
+    quoteOut = result;
+    const minQuoteOut = (quoteOut * BigInt(Math.round((100 - cfg.slippagePercent) * 100))) / 10000n;
+    sellOnCurve = () => walletClient.writeContract({ ...request, args: [balance, minQuoteOut, account.address] });
+  }
 
   const cost = BigInt(pos.costWei);
   const pnlPercent = Number(((quoteOut - cost) * 10000n) / cost) / 100;
@@ -417,15 +516,37 @@ async function managePosition(pos: Position) {
   pos.pnlPercent = pnlPercent;
   savePositions();
 
+  // Trailing stop: once the position has been up trailStart%, the stop rises with the peak and never drops back
+  const peak = Math.max(pos.peakPnlPercent ?? pnlPercent, pnlPercent);
+  const trailStart = cfg.trailStartPercent ?? 30;
+  const trail = cfg.trailPercent ?? 20;
+  let stop = -cfg.stopLossPercent;
+  if (trailStart > 0 && peak >= trailStart) {
+    const trailStop = ((1 + peak / 100) * (1 - trail / 100) - 1) * 100;
+    stop = Math.max(stop, trailStop, 0);
+  }
+  if (pos.peakPnlPercent !== undefined && peak > pos.peakPnlPercent && stop > -cfg.stopLossPercent && (pos.stopPnlPercent ?? -Infinity) < stop) {
+    log(`TRAIL $${pos.symbol}: peak +${peak.toFixed(1)}%, stop moved to +${stop.toFixed(1)}%`);
+  }
+  pos.peakPnlPercent = peak;
+  pos.stopPnlPercent = Math.round(stop * 10) / 10;
+  savePositions();
+
   const heldSeconds = (Date.now() - pos.boughtAt) / 1000;
   let trigger: string | null = null;
   if (pnlPercent >= cfg.takeProfitPercent) trigger = "take profit";
-  else if (pnlPercent <= -cfg.stopLossPercent) trigger = "stop loss";
+  else if (pnlPercent <= stop) trigger = stop > -cfg.stopLossPercent ? "trailing stop" : "stop loss";
   else if (cfg.maxHoldSeconds > 0 && heldSeconds >= cfg.maxHoldSeconds) trigger = "max hold time";
   if (!trigger) return;
 
-  const minQuoteOut = (quoteOut * BigInt(Math.round((100 - cfg.slippagePercent) * 100))) / 10000n;
-  const sellTx = await walletClient.writeContract({ ...request, args: [balance, minQuoteOut, account.address] });
+  if (!sellOnCurve) {
+    const sold = await sellV3(publicClient, walletClient, await v3Pool(pos.token), balance, cfg.slippagePercent);
+    if (sold.received === null) return log(`FAIL  sell $${pos.symbol} (v3) reverted (${sold.hash}), will retry`);
+    const realPnl = Number(((sold.received - cost) * 10000n) / cost) / 100;
+    const sign = realPnl >= 0 ? "+" : "";
+    return close(`SELL  $${pos.symbol} (v3, ${trigger}) for ${formatEther(sold.received)} ETH, ${sign}${realPnl}% (${sold.hash})`, trigger, sold.received, sold.hash);
+  }
+  const sellTx = await sellOnCurve();
   const receipt = await publicClient.waitForTransactionReceipt({ hash: sellTx });
   if (receipt.status !== "success") return log(`FAIL  sell $${pos.symbol} reverted (${sellTx}), will retry`);
   // The price can move between the quote and the sell, so book what the curve actually paid out
@@ -441,18 +562,19 @@ async function managePosition(pos: Position) {
 async function main() {
   loadPositions();
   if (EXECUTE) adoptManualBuys();
-  const [chainId, balance, launchEnabled] = await Promise.all([
+  const [chainId, balance, launchEnabled, v3Enabled] = await Promise.all([
     publicClient.getChainId(),
     publicClient.getBalance({ address: account.address }),
     publicClient.readContract({ address: CONTRACT_ADDRESSES.factory, abi: PONS_FACTORY_ABI, functionName: "launchEnabled" }),
+    v3LaunchEnabled(publicClient),
   ]);
   if (chainId !== robinhoodChain.id) throw new Error(`RPC is on chain ${chainId}, expected ${robinhoodChain.id}`);
 
   console.log(`Pons sniper ${EXECUTE ? "LIVE" : "DRY RUN (add --execute to trade)"}`);
-  console.log(`Wallet ${account.address} | balance ${formatEther(balance)} ETH | factory launches ${launchEnabled ? "enabled" : "PAUSED"}`);
+  console.log(`Wallet ${account.address} | balance ${formatEther(balance)} ETH | v2 launches ${launchEnabled ? "enabled" : "PAUSED"} | v3 launches ${v3Enabled ? "enabled" : "PAUSED"}`);
   console.log(
     `Buy ${cfg.buyEth} ETH each, budget ${cfg.maxTotalSpendEth} ETH, max ${cfg.maxOpenPositions} positions | ` +
-      `TP +${cfg.takeProfitPercent}% / SL -${cfg.stopLossPercent}% / hold ${cfg.maxHoldSeconds || "∞"}s | open positions: ${positions.length}\n`
+      `TP +${cfg.takeProfitPercent}% / SL -${cfg.stopLossPercent}% / trail ${cfg.trailPercent ?? 20}% from +${cfg.trailStartPercent ?? 30}% / hold ${cfg.maxHoldSeconds || "∞"}s | open positions: ${positions.length}\n`
   );
 
   let nextBlock = (await publicClient.getBlockNumber()) + 1n;
@@ -462,13 +584,29 @@ async function main() {
     try {
       const head = await publicClient.getBlockNumber();
       if (head >= nextBlock) {
-        const logs = await publicClient.getLogs({ address: CONTRACT_ADDRESSES.factory, event: TOKEN_LAUNCHED, fromBlock: nextBlock, toBlock: head });
-        nextBlock = head + 1n;
+        // The free publicnode RPC treats blocks older than ~80 (about 8 s) as archive and rejects them.
+        // Read at most 50 blocks per call; if we fell further behind than the RPC allows, jump to recent blocks.
+        if (head - nextBlock > 70n) {
+          log(`warn  fell ${head - nextBlock} blocks behind, skipping to the latest blocks`);
+          nextBlock = head - 50n;
+        }
+        const toBlock = head - nextBlock > 50n ? nextBlock + 50n : head;
+        // One call for both factories. Each event is only trusted from its own factory: forks emit the same events
+        const logs = await publicClient.getLogs({ address: [CONTRACT_ADDRESSES.factory, PONS_V3.factory], events: [TOKEN_LAUNCHED, TOKEN_LAUNCHED_INSTANT], fromBlock: nextBlock, toBlock });
+        nextBlock = toBlock + 1n;
         for (const l of logs) {
-          const { token, curve, deployer, pairToken } = l.args;
-          if (!token || !curve || !deployer || !pairToken) continue;
-          const launch = { token, curve, deployer, pairToken, blockNumber: l.blockNumber };
-          await snipe(launch).catch((err) => retryAfterError(launch, err));
+          const from = l.address.toLowerCase();
+          let launch: LaunchLog | null = null;
+          if (l.eventName === "TokenLaunched" && from === CONTRACT_ADDRESSES.factory.toLowerCase()) {
+            const { token, curve, deployer, pairToken } = l.args;
+            if (token && curve && deployer && pairToken) launch = { version: 2, token, curve, deployer, pairToken, blockNumber: l.blockNumber };
+          } else if (l.eventName === "TokenLaunchedInstant" && from === PONS_V3.factory.toLowerCase()) {
+            const { token, deployer, pairToken } = l.args;
+            if (token && deployer && pairToken) launch = { version: 3, token, curve: ZERO_ADDRESS, deployer, pairToken, blockNumber: l.blockNumber };
+          }
+          if (!launch) continue;
+          const found = launch;
+          await snipe(found).catch((err) => retryAfterError(found, err));
         }
       }
 

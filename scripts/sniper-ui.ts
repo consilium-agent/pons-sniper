@@ -23,9 +23,11 @@ import {
   parseEventLogs,
   type Hex,
 } from "viem";
+import type { PublicClient, WalletClient } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { CONTRACT_ADDRESSES, robinhoodChain } from "../src/config/chain";
 import { PONS_CURVE_ABI, PONS_FACTORY_ABI, PONS_TOKEN_ABI } from "../src/config/abis";
+import { buyV3, ensureV3SellApproval, isV3Launch, loadV3Pool, sellV3, v3SnipeTaxBps } from "../src/ponsV3";
 
 const PORT = Number(process.env.SNIPER_UI_PORT || 3010);
 const CONFIG_PATH = path.resolve("sniper-config.json");
@@ -81,7 +83,7 @@ async function walletBalance(cfg: Config, address: string | null): Promise<strin
   }
 }
 
-const NUMBER_FIELDS = ["slippagePercent", "maxCreatorTaxPercent", "maxSnipeTaxPercent", "maxLaunchAgeSeconds", "maxOpenPositions", "takeProfitPercent", "stopLossPercent", "maxHoldSeconds", "requireSocials", "maxDeployerLaunches"];
+const NUMBER_FIELDS = ["slippagePercent", "maxCreatorTaxPercent", "maxSnipeTaxPercent", "maxLaunchAgeSeconds", "maxOpenPositions", "takeProfitPercent", "stopLossPercent", "trailStartPercent", "trailPercent", "maxHoldSeconds", "requireSocials", "maxDeployerLaunches"];
 const ETH_FIELDS = ["buyEth", "maxTotalSpendEth", "gasReserveEth"];
 const LIST_FIELDS = ["keywords", "blockedKeywords", "allowedDeployers", "blockedDeployers"];
 
@@ -89,13 +91,14 @@ const LIST_FIELDS = ["keywords", "blockedKeywords", "allowedDeployers", "blocked
 function saveConfig(body: Record<string, unknown>): string | null {
   const next: Config = readConfig();
   for (const f of NUMBER_FIELDS) {
-    const n = Number(body[f]);
-    if (!Number.isFinite(n) || n < 0) return `${f} must be a number >= 0`;
+    const raw = String(body[f] ?? "").trim().replace(",", ".");
+    const n = Number(raw);
+    if (raw === "" || !Number.isFinite(n) || n < 0) return `${f}: isi angka >= 0 (contoh 15)`;
     next[f] = n;
   }
   for (const f of ETH_FIELDS) {
-    const v = String(body[f] ?? "").trim();
-    if (!/^\d+(\.\d{1,18})?$/.test(v)) return `${f} must be an ETH amount like 0.005`;
+    const v = String(body[f] ?? "").trim().replace(",", ".").replace(/^\./, "0.");
+    if (!/^\d+(\.\d{1,18})?$/.test(v)) return `${f}: isi jumlah ETH, contoh 0.005`;
     next[f] = v;
   }
   for (const f of LIST_FIELDS) {
@@ -126,7 +129,7 @@ function startBot(execute: boolean): string | null {
   if (!walletAddress(readConfig())) return "Save a private key first.";
   if (!fs.existsSync(CONFIG_PATH)) return "Save the settings first.";
   const args = ["scripts/pons-sniper.ts", ...(execute ? ["--execute"] : [])];
-  const child = spawn(path.resolve("node_modules/.bin/tsx"), args, { env: { ...process.env, NODE_NO_WARNINGS: "1" } });
+  const child = spawn(process.execPath, [path.resolve("node_modules/tsx/dist/cli.mjs"), ...args], { env: { ...process.env, NODE_NO_WARNINGS: "1" } });
   bot = child;
   botMode = execute ? "live" : "dry";
   pushLog(`--- started ${execute ? "LIVE" : "DRY RUN"} at ${new Date().toLocaleTimeString()} ---`);
@@ -144,7 +147,8 @@ function startBot(execute: boolean): string | null {
 
 interface StoredPosition {
   token: `0x${string}`;
-  curve: `0x${string}`;
+  curve: `0x${string}`; // zero address for v3 tokens
+  version?: 3; // missing = v2 (bonding curve)
   symbol: string;
   costWei: string;
   boughtAt: number;
@@ -165,9 +169,54 @@ interface Trade {
 let selling = false;
 let buying = false;
 
+/** What the wallet can spend: the wanted amount, or less when only the gas reserve would be left. */
+function manualBuyAmount(cfg: Config, amountText: string, balance: bigint): bigint {
+  const reserve = parseEther(String(cfg.gasReserveEth ?? "0.001"));
+  const wanted = parseEther(amountText);
+  const spendable = balance > reserve ? balance - reserve : 0n;
+  const buyWei = wanted < spendable ? wanted : spendable;
+  if (buyWei === 0n) throw new Error(`Saldo wallet ${formatEther(balance)} ETH, tidak cukup (cadangan gas ${formatEther(reserve)} ETH).`);
+  return buyWei;
+}
+
+/** Hands a manual buy to the bot (inbox while it runs, positions file otherwise). */
+function storeManualPosition(position: StoredPosition & { buyTx: string }) {
+  if (bot) {
+    fs.writeFileSync(INBOX_PATH, JSON.stringify([...readJson<unknown[]>(INBOX_PATH, []), position], null, 2), "utf-8");
+  } else {
+    fs.writeFileSync(POSITIONS_PATH, JSON.stringify([...readJson<unknown[]>(POSITIONS_PATH, []), position], null, 2), "utf-8");
+  }
+}
+
+
+/** Manual buy of a v3 token on its Uniswap v4 pool. */
+async function buyManualV3(cfg: Config, token: `0x${string}`, amountText: string, publicClient: PublicClient, walletClient: WalletClient, owner: `0x${string}`) {
+  const pool = await loadV3Pool(publicClient, token);
+  if (BigInt(pool.pairToken) !== 0n) throw new Error("Token ini tidak dipasangkan dengan ETH.");
+  const [symbol, snipeTaxBps, balance] = await Promise.all([
+    publicClient.readContract({ address: token, abi: PONS_TOKEN_ABI, functionName: "symbol" }),
+    v3SnipeTaxBps(publicClient, pool),
+    publicClient.getBalance({ address: owner }),
+  ]);
+  const maxSnipeTax = Number(cfg.maxSnipeTaxPercent ?? 1);
+  if (snipeTaxBps > maxSnipeTax * 100) {
+    throw new Error(`Anti-snipe tax $${symbol} masih ${snipeTaxBps / 100}% (batas ${maxSnipeTax}%). Tunggu beberapa detik lalu coba lagi.`);
+  }
+  const buyWei = manualBuyAmount(cfg, amountText, balance);
+  const { hash: buyTx, tokensOut } = await buyV3(publicClient, walletClient, pool, buyWei, Number(cfg.slippagePercent ?? 15));
+  const receipt = await publicClient.waitForTransactionReceipt({ hash: buyTx });
+  if (receipt.status !== "success") throw new Error(`Transaksi beli gagal (${buyTx}), harga bergerak melewati slippage. Coba lagi.`);
+
+  storeManualPosition({ token, curve: "0x0000000000000000000000000000000000000000", version: 3, symbol, costWei: buyWei.toString(), boughtAt: Date.now(), buyTx });
+  pushLog(`[${new Date().toLocaleTimeString()}] BUY   $${symbol} ${token} (manual, v3) for ${formatEther(buyWei)} ETH (${buyTx})`);
+  // Approve Permit2 + router now so selling later is one transaction
+  await ensureV3SellApproval(publicClient, walletClient, token, maxUint256 >> 96n).catch(() => undefined);
+  return { symbol, spent: formatEther(buyWei), tokens: formatEther(tokensOut), tx: buyTx };
+}
+
 /**
  * Manual buy, for launches the bot was too late for: buys `ethAmount` (or what the wallet has above the gas reserve)
- * of a Pons token on its curve, then hands the position to the bot so take profit / stop loss still apply.
+ * of a Pons token (v2 on its curve, v3 on its Uniswap v4 pool), then hands the position to the bot so take profit / stop loss still apply.
  */
 async function buyManual(tokenInput: string, ethAmount: string): Promise<{ symbol: string; spent: string; tokens: string; tx: string }> {
   if (buying) throw new Error("Pembelian lain masih berjalan.");
@@ -189,8 +238,9 @@ async function buyManual(tokenInput: string, ethAmount: string): Promise<{ symbo
     const publicClient = createPublicClient({ chain: robinhoodChain, transport });
     const walletClient = createWalletClient({ account, chain: robinhoodChain, transport });
 
+    if (await isV3Launch(publicClient, token)) return await buyManualV3(cfg, token, amountText, publicClient, walletClient, account.address);
     const launch = await publicClient.readContract({ address: CONTRACT_ADDRESSES.factory, abi: PONS_FACTORY_ABI, functionName: "getLaunchedToken", args: [token] });
-    if (!launch.exists) throw new Error("Itu bukan token Pons.");
+    if (!launch.exists) throw new Error("Itu bukan token Pons (v2 maupun v3).");
     if (launch.pairToken !== ZERO_ADDRESS) throw new Error("Token ini tidak dipasangkan dengan ETH.");
     const curve = launch.curve;
     const [symbol, graduated, snipeTaxBps, balance] = await Promise.all([
@@ -206,11 +256,7 @@ async function buyManual(tokenInput: string, ethAmount: string): Promise<{ symbo
     }
 
     // Like the bot: a wallet a little short buys with what it has above the gas reserve
-    const reserve = parseEther(String(cfg.gasReserveEth ?? "0.001"));
-    const wanted = parseEther(amountText);
-    const spendable = balance > reserve ? balance - reserve : 0n;
-    const buyWei = wanted < spendable ? wanted : spendable;
-    if (buyWei === 0n) throw new Error(`Saldo wallet ${formatEther(balance)} ETH, tidak cukup (cadangan gas ${formatEther(reserve)} ETH).`);
+    const buyWei = manualBuyAmount(cfg, amountText, balance);
 
     const { request, result: tokensOut } = await publicClient.simulateContract({
       account,
@@ -226,12 +272,7 @@ async function buyManual(tokenInput: string, ethAmount: string): Promise<{ symbo
     const receipt = await publicClient.waitForTransactionReceipt({ hash: buyTx });
     if (receipt.status !== "success") throw new Error(`Transaksi beli gagal (${buyTx}), harga bergerak melewati slippage. Coba lagi.`);
 
-    const position = { token, curve, symbol, costWei: buyWei.toString(), boughtAt: Date.now(), buyTx };
-    if (bot) {
-      fs.writeFileSync(INBOX_PATH, JSON.stringify([...readJson<unknown[]>(INBOX_PATH, []), position], null, 2), "utf-8");
-    } else {
-      fs.writeFileSync(POSITIONS_PATH, JSON.stringify([...readJson<unknown[]>(POSITIONS_PATH, []), position], null, 2), "utf-8");
-    }
+    storeManualPosition({ token, curve, symbol, costWei: buyWei.toString(), boughtAt: Date.now(), buyTx });
     pushLog(`[${new Date().toLocaleTimeString()}] BUY   $${symbol} ${token} (manual) for ${formatEther(buyWei)} ETH (${buyTx})`);
 
     // Approve now so selling later is one transaction
@@ -246,7 +287,19 @@ async function buyManual(tokenInput: string, ethAmount: string): Promise<{ symbo
   }
 }
 
-/** Manual exit: sells the whole balance of one open position on its curve, right now. */
+/** Books a manual sale in the history and drops the position. */
+function finishManualSell(pos: StoredPosition, received: bigint, sellTx: string): string {
+  pushLog(`[${new Date().toLocaleTimeString()}] SELL  $${pos.symbol} (manual${pos.version === 3 ? ", v3" : ""}) for ${formatEther(received)} ETH (${sellTx})`);
+  const history = readJson<Trade[]>(HISTORY_PATH, []);
+  history.push({ token: pos.token, symbol: pos.symbol, costWei: pos.costWei, receivedWei: received.toString(), boughtAt: pos.boughtAt, closedAt: Date.now(), reason: "manual", tx: sellTx });
+  fs.writeFileSync(HISTORY_PATH, JSON.stringify(history, null, 2), "utf-8");
+  // Drop the position here so the running bot does not also log it as "sold outside the bot"
+  const rest = readJson<StoredPosition[]>(POSITIONS_PATH, []).filter((p) => p.token.toLowerCase() !== pos.token.toLowerCase());
+  fs.writeFileSync(POSITIONS_PATH, JSON.stringify(rest, null, 2), "utf-8");
+  return formatEther(received);
+}
+
+/** Manual exit: sells the whole balance of one open position right now (v2 on its curve, v3 on its pool). */
 async function sellPosition(token: string): Promise<string> {
   if (selling) throw new Error("Another sell is still in progress.");
   const cfg = readConfig();
@@ -261,6 +314,14 @@ async function sellPosition(token: string): Promise<string> {
     const transport = viemHttp(cfg.rpcUrl || process.env.ROBINHOOD_RPC_URL || undefined);
     const publicClient = createPublicClient({ chain: robinhoodChain, transport });
     const walletClient = createWalletClient({ account, chain: robinhoodChain, transport });
+
+    if (pos.version === 3) {
+      const balance = await publicClient.readContract({ address: pos.token, abi: PONS_TOKEN_ABI, functionName: "balanceOf", args: [account.address] });
+      if (balance === 0n) throw new Error("The wallet holds none of this token anymore.");
+      const sold = await sellV3(publicClient, walletClient, await loadV3Pool(publicClient, pos.token), balance, Number(cfg.slippagePercent ?? 15));
+      if (sold.received === null) throw new Error(`Sell transaction reverted (${sold.hash})`);
+      return finishManualSell(pos, sold.received, sold.hash);
+    }
 
     const [balance, allowance] = await Promise.all([
       publicClient.readContract({ address: pos.token, abi: PONS_TOKEN_ABI, functionName: "balanceOf", args: [account.address] }),
@@ -288,14 +349,7 @@ async function sellPosition(token: string): Promise<string> {
     const paid = parseEventLogs({ abi: PONS_CURVE_ABI, eventName: "CurveSell", logs: receipt.logs }).find((l) => l.address.toLowerCase() === pos.curve.toLowerCase());
     const received = paid?.args.quoteOut ?? quoteOut;
 
-    pushLog(`[${new Date().toLocaleTimeString()}] SELL  $${pos.symbol} (manual) for ${formatEther(received)} ETH (${sellTx})`);
-    const history = readJson<Trade[]>(HISTORY_PATH, []);
-    history.push({ token: pos.token, symbol: pos.symbol, costWei: pos.costWei, receivedWei: received.toString(), boughtAt: pos.boughtAt, closedAt: Date.now(), reason: "manual", tx: sellTx });
-    fs.writeFileSync(HISTORY_PATH, JSON.stringify(history, null, 2), "utf-8");
-    // Drop the position here so the running bot does not also log it as "sold outside the bot"
-    const rest = readJson<StoredPosition[]>(POSITIONS_PATH, []).filter((p) => p.token.toLowerCase() !== token.toLowerCase());
-    fs.writeFileSync(POSITIONS_PATH, JSON.stringify(rest, null, 2), "utf-8");
-    return formatEther(received);
+    return finishManualSell(pos, received, sellTx);
   } finally {
     selling = false;
   }
@@ -520,6 +574,8 @@ const PAGE = String.raw`<!doctype html>
         <label>3. Budget total (ETH)<small>Bot berhenti membeli setelah habis segini</small><input name="maxTotalSpendEth"></label>
         <label>4. Take profit (%)<small>Jual otomatis saat untung segini</small><input name="takeProfitPercent"></label>
         <label>5. Stop loss (%)<small>Jual otomatis saat rugi segini</small><input name="stopLossPercent"></label>
+        <label>SL naik mulai untung (%)<small>Setelah untung segini, SL ikut naik mengikuti harga tertinggi. 0 = mati</small><input name="trailStartPercent"></label>
+        <label>Jarak SL dari puncak (%)<small>Jual kalau nilai turun segini dari puncaknya (tidak pernah di bawah modal)</small><input name="trailPercent"></label>
       </div>
       <div style="margin-top:12px">
         <label>6. Hanya snipe token dari dev ini (alamat 0x, pisahkan koma)<small>Isi alamat wallet dev kamu untuk snipe token sendiri. Kosong = snipe semua token baru</small><textarea name="allowedDeployers" rows="2"></textarea></label>
@@ -564,7 +620,7 @@ const PAGE = String.raw`<!doctype html>
     if (l.indexOf("FAIL") > 0 || l.indexOf("error") > 0) return "fail";
     return "";
   }
-  var REASONS = { "take profit": "Take profit", "stop loss": "Stop loss", "max hold time": "Waktu hold habis", "manual": "Jual manual", "graduated": "Graduate ke DEX (jual manual)", "sold outside the bot": "Dijual di luar bot" };
+  var REASONS = { "take profit": "Take profit", "stop loss": "Stop loss", "trailing stop": "SL naik (kunci untung)", "max hold time": "Waktu hold habis", "manual": "Jual manual", "graduated": "Graduate ke DEX (jual manual)", "sold outside the bot": "Dijual di luar bot" };
   function eth(wei) { return (Number(wei) / 1e18).toFixed(6); }
   function signed(n) { return '<span class="' + (n >= 0 ? "up" : "down") + '">' + (n >= 0 ? "+" : "") + n.toFixed(6) + "</span>"; }
   function pct(n) { return '<span class="' + (n >= 0 ? "up" : "down") + '">' + (n >= 0 ? "+" : "") + n.toFixed(2) + "%</span>"; }
@@ -603,10 +659,10 @@ const PAGE = String.raw`<!doctype html>
       }
 
       $("positions").innerHTML = s.positions.length
-        ? '<div class="scroll"><table><tr><th>Token</th><th>Alamat</th><th>Modal</th><th>Nilai sekarang</th><th>Untung/rugi</th><th>Dibeli</th><th></th></tr>' + s.positions.map(function (p) {
+        ? '<div class="scroll"><table><tr><th>Token</th><th>Alamat</th><th>Modal</th><th>Nilai sekarang</th><th>Untung/rugi</th><th>SL sekarang</th><th>Dibeli</th><th></th></tr>' + s.positions.map(function (p) {
             var value = p.valueWei ? eth(p.valueWei) + " ETH" : '<span class="muted">menghitung...</span>';
             var pnl = typeof p.pnlPercent === "number" ? pct(p.pnlPercent) : "-";
-            return "<tr><td>$" + esc(p.symbol) + '</td><td class="mono">' + esc(p.token) + "</td><td>" + eth(p.costWei) + " ETH</td><td>" + value + "</td><td>" + pnl + "</td><td>" + new Date(p.boughtAt).toLocaleTimeString() + '</td><td><button class="danger" data-sell="' + esc(p.token) + '" data-symbol="' + esc(p.symbol) + '">Jual sekarang</button></td></tr>';
+            return "<tr><td>$" + esc(p.symbol) + '</td><td class="mono">' + esc(p.token) + "</td><td>" + eth(p.costWei) + " ETH</td><td>" + value + "</td><td>" + pnl + "</td><td>" + (typeof p.stopPnlPercent === "number" ? pct(p.stopPnlPercent) : "-") + "</td><td>" + new Date(p.boughtAt).toLocaleTimeString() + '</td><td><button class="danger" data-sell="' + esc(p.token) + '" data-symbol="' + esc(p.symbol) + '">Jual sekarang</button></td></tr>';
           }).join("") + "</table></div>"
         : "Tidak ada posisi.";
 

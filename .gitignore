@@ -8,3 +8,7 @@ sniper-history.json
 .env*
 .DS_Store
 sniper-manual-buys.json*
+
+# local backups and dashboard log
+backups/
+sniper-ui.log

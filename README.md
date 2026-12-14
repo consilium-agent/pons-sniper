@@ -1,15 +1,18 @@
 # Pons Sniper (Robinhood Chain)
 
-Bot snipe token Pons v2 di Robinhood Chain, lengkap dengan dashboard web lokal.
+Bot snipe token Pons **v2 dan v3** di Robinhood Chain, lengkap dengan dashboard web lokal.
+
+> Fork dari [JelasBeres/pons-sniper](https://github.com/JelasBeres/pons-sniper), ditambah dukungan Pons v3, trailing stop, dan deteksi yang lebih cepat.
 
 - Menunggu launch dari wallet dev tertentu (atau semua dev), lalu membeli begitu snipe tax Pons turun di bawah batas.
-- Jual otomatis saat take profit, stop loss, atau waktu hold habis (`maxHoldSeconds: 0` = tanpa batas waktu hold). Ada juga tombol **Jual sekarang**.
+- Pons v2 dibeli lewat bonding curve; Pons v3 (tanpa curve) dibeli lewat pool Uniswap v4 token itu. Keduanya dipantau sekaligus.
+- Jual otomatis saat take profit, stop loss, trailing stop (`trailStartPercent` / `trailPercent`), atau waktu hold habis (`maxHoldSeconds: 0` = tanpa batas waktu hold). Ada juga tombol **Jual sekarang**.
 - Menampilkan untung/rugi posisi terbuka dan riwayat trade.
 
 ## Cara pakai
 
 ```bash
-git clone https://github.com/JelasBeres/pons-sniper.git
+git clone https://github.com/consilium-agent/pons-sniper.git
 cd pons-sniper
 npm install
 npm start
